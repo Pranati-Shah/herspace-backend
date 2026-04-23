@@ -68,7 +68,7 @@ const updateAboutYou = async (req, res) => {
     const profile = await AboutYou.findOneAndUpdate(
       { userId: req.user.id },
       { name, ageGroup, lifeStage, supportType, sleep, stress },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     if (!profile)

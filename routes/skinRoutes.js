@@ -19,7 +19,19 @@ const upload = multer({
 });
 
 // POST /api/skin/analyze  — upload + moderate + analyze + save
-router.post("/analyze", protect, upload.single("image"), analyzeSkin);
+router.post("/analyze", protect, (req, res, next) => {
+  upload.single("image")(req, res, (err) => {
+    if (!err) return next();
+
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      return res.status(400).json({ message: "Image is too large. Max size is 5MB." });
+    }
+
+    return res.status(400).json({
+      message: err.message || "Invalid image upload.",
+    });
+  });
+}, analyzeSkin);
 
 // GET  /api/skin/history  — fetch all skin entries + pattern insight
 router.get("/history",  protect, getSkinHistory);

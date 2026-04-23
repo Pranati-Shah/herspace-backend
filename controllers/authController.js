@@ -3,11 +3,13 @@ const bcrypt = require("bcryptjs");
 const jwt    = require("jsonwebtoken");
 
 // ── COOKIE OPTIONS ────────────────────────────────────────────────────────────
+const isProduction = process.env.NODE_ENV === "production";
 const COOKIE_OPTIONS = {
   httpOnly: true,
-  secure: false,                        // true in production (HTTPS)
-  sameSite: "lax",
-  maxAge: 7 * 24 * 60 * 60 * 1000,     // 7 days ✅
+  secure: isProduction,
+  // Cross-site cookies require "none" + secure=true in production.
+  sameSite: isProduction ? "none" : "lax",
+  maxAge: 7 * 24 * 60 * 60 * 1000,
 };
 
 const MAX_LOGIN_ATTEMPTS = 3;           // lock after 3 failed attempts
@@ -17,6 +19,9 @@ const verifyTurnstileToken = async ({ token, ip }) => {
   const secret = process.env.TURNSTILE_SECRET_KEY;
   if (!secret) {
     throw new Error("TURNSTILE_SECRET_KEY is not configured");
+  }
+  if (typeof fetch !== "function") {
+    throw new Error("Global fetch is unavailable in this Node runtime");
   }
 
   const body = new URLSearchParams({
@@ -35,6 +40,7 @@ const verifyTurnstileToken = async ({ token, ip }) => {
   });
 
   if (!response.ok) {
+    console.error("Turnstile verify failed with status:", response.status);
     return { success: false };
   }
 
@@ -150,7 +156,7 @@ const login = async (req, res) => {
 
   } catch (error) {
     console.error("Login error:", error.message);
-    res.status(500).json({ message: "Server error. Please try again." });
+    res.status(500).json({ message: "Login failed due to a server configuration error. Please try again." });
   }
 };
 
@@ -158,8 +164,8 @@ const login = async (req, res) => {
 const logout = (req, res) => {
   res.clearCookie("token", {
     httpOnly: true,
-    secure: false,       // ✅ must match COOKIE_OPTIONS
-    sameSite: "lax",     // ✅ must match COOKIE_OPTIONS
+    secure: isProduction,
+    sameSite: isProduction ? "none" : "lax",
   });
   res.status(200).json({ message: "Logged out successfully." });
   };

@@ -3,6 +3,21 @@ const RapidFire    = require("../models/RapidFire");
 
 const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY;
 
+const ZONE_DISPLAY_NAMES = {
+  healthy: "stabilize and recover",
+  mild: "support sensitivity",
+  moderate: "build consisteny",
+  high: "maintain and optimize",
+};
+
+function getZoneDisplayName(zone) {
+  return ZONE_DISPLAY_NAMES[zone] || zone;
+}
+
+function shouldShowDoctorPart(zone) {
+  return zone === "moderate" || zone === "high";
+}
+
 const AI_MODELS = [
   "deepseek/deepseek-r1-distill-llama-70b:free",
   "deepseek/deepseek-chat-v3-0324:free",
@@ -186,10 +201,13 @@ function buildMonthlyRiskEvent(snapshot) {
 function buildMiniRiskEvent(tracker, miniCheckin, stabilityScore) {
   const miniScore = getMiniCheckinScore(miniCheckin);
   const currentZone = tracker?.current?.zone || "mild";
+  const isDoctorVisibleZone = shouldShowDoctorPart(currentZone);
   const highRiskMini =
-    (currentZone === "high" && stabilityScore !== "Improving") ||
-    (currentZone === "moderate" && stabilityScore === "Worsening") ||
-    miniScore <= -3;
+    isDoctorVisibleZone && (
+      (currentZone === "high" && stabilityScore !== "Improving") ||
+      (currentZone === "moderate" && stabilityScore === "Worsening") ||
+      miniScore <= -3
+    );
 
   if (!highRiskMini) return null;
 
@@ -203,6 +221,230 @@ function buildMiniRiskEvent(tracker, miniCheckin, stabilityScore) {
 
 function countHighRiskEvents(tracker) {
   return (tracker?.riskEvents || []).filter((event) => event.level === "high").length;
+}
+
+function normalizeSymptoms(symptoms = []) {
+  return [...new Set(
+    (Array.isArray(symptoms) ? symptoms : [])
+      .map((item) => String(item || "").trim().toLowerCase())
+      .filter(Boolean)
+  )].sort();
+}
+
+function snapshotsEquivalent(current, latest) {
+  const currentSymptoms = normalizeSymptoms(current?.detectedSymptoms);
+  const latestSymptoms = normalizeSymptoms(latest?.detectedSymptoms);
+  return (
+    current?.zone === latest?.zone &&
+    Number(current?.finalScore ?? 0) === Number(latest?.finalScore ?? 0) &&
+    Number(current?.confidencePct ?? 0) === Number(latest?.confidencePct ?? 0) &&
+    currentSymptoms.length === latestSymptoms.length &&
+    currentSymptoms.every((symptom, idx) => symptom === latestSymptoms[idx])
+  );
+}
+
+function withZoneMeta(snapshot) {
+  if (!snapshot) return snapshot;
+  const plain = typeof snapshot.toObject === "function" ? snapshot.toObject() : { ...snapshot };
+  return {
+    ...plain,
+    zoneDisplayName: getZoneDisplayName(plain.zone),
+    showDoctorPart: shouldShowDoctorPart(plain.zone),
+  };
+}
+
+function withTrackerZoneMeta(tracker) {
+  if (!tracker) return tracker;
+  const plain = typeof tracker.toObject === "function" ? tracker.toObject() : { ...tracker };
+  return {
+    ...plain,
+    current: withZoneMeta(plain.current),
+    history: Array.isArray(plain.history) ? plain.history.map(withZoneMeta) : [],
+  };
+}
+
+function getZoneSeverity(zone) {
+  const severity = { healthy: 1, mild: 2, moderate: 3, high: 4 };
+  return severity[zone] || 0;
+}
+
+function buildRapidFirePatterns(latestRapidFire) {
+  if (!latestRapidFire) return [];
+
+  const rf = typeof latestRapidFire.toObject === "function"
+    ? latestRapidFire.toObject()
+    : latestRapidFire;
+
+  const symptoms = Array.isArray(rf.detectedSymptoms) ? rf.detectedSymptoms : [];
+  const lifestyleAnswers = Array.isArray(rf.lifestyleAnswers) ? rf.lifestyleAnswers : [];
+
+  const has = (key) => symptoms.includes(key);
+
+  const patterns = [];
+
+  // Symptom-combination patterns (mirrors the style used in period tracker insights)
+  if (has("irregularPeriods")) {
+    patterns.push({
+      type: "alert",
+      icon: "📅",
+      title: "Cycle Pattern",
+      text: "Irregular cycles can be a hallmark of PCOD and often point to ovulation imbalance.",
+    });
+  }
+
+  if (has("hairThinning") && has("facialHair")) {
+    patterns.push({
+      type: "info",
+      icon: "💆‍♀️",
+      title: "Hair Pattern",
+      text: "Scalp thinning combined with facial hair growth is a classic androgen excess pattern common in PCOD.",
+    });
+  }
+
+  if (has("acne") || has("darkPatches")) {
+    patterns.push({
+      type: "info",
+      icon: "✨",
+      title: "Skin & Hormones",
+      text: "Persistent acne (especially jaw/chin) and dark patches are often androgen/insulin-driven and can signal hormonal imbalance.",
+    });
+  }
+
+  if (has("weightGain") && has("darkPatches")) {
+    patterns.push({
+      type: "info",
+      icon: "⚖️",
+      title: "Weight & Insulin",
+      text: "Weight gain along with dark patches can suggest insulin resistance — a common metabolic driver in PCOD.",
+    });
+  }
+
+  if (has("moodSwings")) {
+    patterns.push({
+      type: "info",
+      icon: "🧠",
+      title: "Mood Pattern",
+      text: "Mood swings can track with hormonal fluctuations and higher cortisol — stress and sleep support can help a lot.",
+    });
+  }
+
+  if (has("ovulationIssues")) {
+    patterns.push({
+      type: "alert",
+      icon: "🥚",
+      title: "Ovulation Pattern",
+      text: "Difficulty with ovulation can be a strong PCOD signal. Tracking ovulation signs and consulting a clinician can clarify next steps.",
+    });
+  }
+
+  // Lifestyle patterns (lightweight, based on self-reported answers)
+  const answerIsOften = (a) => {
+    const v = String(a || "").toLowerCase();
+    return v === "often" || v === "always";
+  };
+
+  const sleepQ = lifestyleAnswers.find((l) => l.question?.toLowerCase().includes("sleep"));
+  if (sleepQ && answerIsOften(sleepQ.answer)) {
+    patterns.push({
+      type: "tip",
+      icon: "😴",
+      title: "Sleep Pattern",
+      text: "Poor sleep can worsen insulin sensitivity and cortisol — 7–8 hours consistently makes a measurable difference.",
+    });
+  }
+
+  const stressQ = lifestyleAnswers.find((l) => l.question?.toLowerCase().includes("stress"));
+  if (stressQ && answerIsOften(stressQ.answer)) {
+    patterns.push({
+      type: "tip",
+      icon: "🌸",
+      title: "Stress Pattern",
+      text: "High stress elevates cortisol which can worsen PCOD symptoms — even 10 minutes daily of breathwork helps.",
+    });
+  }
+
+  return patterns;
+}
+
+function buildZonePattern(assessments = []) {
+  const snapshots = (assessments || []).filter(Boolean);
+  if (snapshots.length === 0) {
+    return {
+      detected: false,
+      code: "no_data",
+      message: "No assessments available yet.",
+      patterns: [],
+    };
+  }
+
+  if (snapshots.length === 1) {
+    return {
+      detected: true,
+      code: "single_assessment",
+      message: "Pattern insights from your latest assessment",
+      patterns: [],
+    };
+  }
+
+  const last = snapshots[0];
+  const prev = snapshots[1];
+  const last3 = snapshots.slice(0, 3);
+
+  if (last3.length === 3 && last3.every((item) => item.zone === last.zone)) {
+    return {
+      detected: true,
+      code: "persistent_zone",
+      message: `Consistent pattern: staying in ${getZoneDisplayName(last.zone)} zone.`,
+      zone: last.zone,
+      zoneDisplayName: getZoneDisplayName(last.zone),
+      patterns: [],
+    };
+  }
+
+  if (last.zone === prev.zone) {
+    return {
+      detected: true,
+      code: "short_repeat",
+      message: `Pattern detected: recent assessments remain in ${getZoneDisplayName(last.zone)} zone.`,
+      zone: last.zone,
+      zoneDisplayName: getZoneDisplayName(last.zone),
+      patterns: [],
+    };
+  }
+
+  const delta = getZoneSeverity(last.zone) - getZoneSeverity(prev.zone);
+  if (delta < 0) {
+    return {
+      detected: true,
+      code: "improving",
+      message: "Pattern detected: your recent trend is improving.",
+      fromZone: prev.zone,
+      toZone: last.zone,
+      fromZoneDisplayName: getZoneDisplayName(prev.zone),
+      toZoneDisplayName: getZoneDisplayName(last.zone),
+      patterns: [],
+    };
+  }
+
+  if (delta > 0) {
+    return {
+      detected: true,
+      code: "worsening",
+      message: "Pattern detected: your recent trend needs extra support.",
+      fromZone: prev.zone,
+      toZone: last.zone,
+      fromZoneDisplayName: getZoneDisplayName(prev.zone),
+      toZoneDisplayName: getZoneDisplayName(last.zone),
+      patterns: [],
+    };
+  }
+
+  return {
+    detected: false,
+    code: "inconclusive",
+    message: "Pattern is still forming. Keep tracking consistently.",
+    patterns: [],
+  };
 }
 
 // ── Build days payload ─────────────────────────────────────────────────────────
@@ -302,12 +544,13 @@ const getZonesStatus = async (req, res) => {
             },
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       );
     }
 
     const highRiskLoopCount = countHighRiskEvents(tracker);
-    const doctorTrigger = highRiskLoopCount >= 3 && !tracker.doctorRequest?.triggered;
+    const doctorAllowedZone = shouldShowDoctorPart(tracker?.current?.zone);
+    const doctorTrigger = doctorAllowedZone && highRiskLoopCount >= 3 && !tracker.doctorRequest?.triggered;
     if (doctorTrigger) {
       await ZonesTracker.findOneAndUpdate(
         { userId: req.user.id },
@@ -321,13 +564,29 @@ const getZonesStatus = async (req, res) => {
     }
 
     const days = buildDaysPayload(tracker);
+    const latestRapidFire = await RapidFire
+      .findOne({ userId: req.user.id })
+      .sort({ createdAt: -1 })
+      .select("zone finalScore confidencePct detectedSymptoms lifestyleAnswers createdAt");
 
+    const latestAssessments = await RapidFire
+      .find({ userId: req.user.id })
+      .sort({ createdAt: -1 })
+      .limit(3)
+      .select("zone finalScore confidencePct detectedSymptoms createdAt");
+
+    const pattern = buildZonePattern(latestAssessments);
+    pattern.patterns = buildRapidFirePatterns(latestRapidFire);
+
+    const trackerWithMeta = withTrackerZoneMeta(tracker);
     return res.status(200).json({
       hasZones: true,
-      tracker,
+      tracker: trackerWithMeta,
       ...days,
       highRiskLoopCount: countHighRiskEvents(tracker),
       doctorTriggered: tracker.doctorRequest?.triggered || false,
+      showDoctorPart: shouldShowDoctorPart(tracker?.current?.zone),
+      pattern,
     });
 
   } catch (err) {
@@ -337,10 +596,52 @@ const getZonesStatus = async (req, res) => {
 };
 
 // ══════════════════════════════════════════════════════════════════════════════
+// POST /api/zones/doctor-cta-test
+// ── Test-only helper: instantly triggers doctor CTA (moderate/high only)
+// ══════════════════════════════════════════════════════════════════════════════
+const enableDoctorCtaTest = async (req, res) => {
+  try {
+    const tracker = await ZonesTracker.findOne({ userId: req.user.id });
+    if (!tracker) return res.status(404).json({ message: "No zones tracker found." });
+
+    const zone = tracker.current?.zone;
+    if (!shouldShowDoctorPart(zone)) {
+      return res.status(400).json({
+        message: "Doctor CTA is only available in moderate/high zones.",
+        zone,
+        zoneDisplayName: getZoneDisplayName(zone),
+      });
+    }
+
+    const now = new Date();
+    tracker.doctorRequest = {
+      ...tracker.doctorRequest,
+      triggered: true,
+      triggeredAt: tracker.doctorRequest?.triggeredAt || now,
+      summary: "Doctor CTA test mode enabled (manual trigger).",
+      status: tracker.doctorRequest?.status || "pending",
+      doctorResponse: tracker.doctorRequest?.doctorResponse,
+    };
+
+    await tracker.save();
+
+    return res.status(200).json({
+      message: "Doctor CTA test mode enabled.",
+      doctorTriggered: true,
+      showDoctorPart: true,
+      tracker: withTrackerZoneMeta(tracker),
+    });
+  } catch (err) {
+    console.error("enableDoctorCtaTest error:", err.message);
+    return res.status(500).json({ message: "Server error." });
+  }
+};
+
+// ══════════════════════════════════════════════════════════════════════════════
 // POST /api/zones/sync
 // ── Called ONCE after each new RapidFire quiz completes
 // ── Pushes OLD current to history, sets NEW current
-// ── Skips if this RapidFire result is already the current one
+// ── Skips only when core snapshot fields are unchanged
 // ══════════════════════════════════════════════════════════════════════════════
 const syncRapidFire = async (req, res) => {
   try {
@@ -377,20 +678,23 @@ const syncRapidFire = async (req, res) => {
           submittedAt:    new Date(),
         },
       });
-      return res.status(200).json({ message: "Zones tracker created.", tracker });
+      const trackerWithMeta = withTrackerZoneMeta(tracker);
+      return res.status(200).json({
+        message: "Zones tracker created.",
+        tracker: trackerWithMeta,
+        showDoctorPart: shouldShowDoctorPart(trackerWithMeta?.current?.zone),
+      });
     }
 
-    // ── Already synced? Compare RapidFire _id stored in current.savedAt ───
-    // Use createdAt timestamp comparison — if they match, skip
-    const currentSavedAt  = tracker.current?.savedAt
-      ? new Date(tracker.current.savedAt).getTime()
-      : 0;
-    const latestCreatedAt = new Date(latest.createdAt).getTime();
-
-    if (currentSavedAt === latestCreatedAt) {
-      // This exact RapidFire result is already the current — nothing to do
-      console.log("✅ syncRapidFire: already up to date, skipping");
-      return res.status(200).json({ message: "Already synced.", tracker });
+    // ── Already synced? Skip only if snapshot fields are truly unchanged ───
+    if (snapshotsEquivalent(tracker.current, newSnapshot)) {
+      console.log("✅ syncRapidFire: unchanged snapshot, skipping");
+      const trackerWithMeta = withTrackerZoneMeta(tracker);
+      return res.status(200).json({
+        message: "Already synced.",
+        tracker: trackerWithMeta,
+        showDoctorPart: shouldShowDoctorPart(trackerWithMeta?.current?.zone),
+      });
     }
 
     // ── New result — push old current to history, set new current ─────────
@@ -421,11 +725,16 @@ const syncRapidFire = async (req, res) => {
     tracker = await ZonesTracker.findOneAndUpdate(
       { userId: req.user.id },
       updateDoc,
-      { new: true }
+      { returnDocument: "after" }
     );
 
     console.log(`✅ syncRapidFire: synced new zone=${latest.zone}`);
-    return res.status(200).json({ message: "Zones synced.", tracker });
+    const trackerWithMeta = withTrackerZoneMeta(tracker);
+    return res.status(200).json({
+      message: "Zones synced.",
+      tracker: trackerWithMeta,
+      showDoctorPart: shouldShowDoctorPart(trackerWithMeta?.current?.zone),
+    });
 
   } catch (err) {
     console.error("SyncRapidFire error:", err.message);
@@ -479,11 +788,11 @@ const submitMiniCheckin = async (req, res) => {
     const updated = await ZonesTracker.findOneAndUpdate(
       { userId: req.user.id },
       updateDoc,
-      { new: true }
+      { returnDocument: "after" }
     );
 
     const highRiskLoopCount = countHighRiskEvents(updated);
-    if (highRiskLoopCount >= 3 && !updated.doctorRequest?.triggered) {
+    if (shouldShowDoctorPart(updated?.current?.zone) && highRiskLoopCount >= 3 && !updated.doctorRequest?.triggered) {
       updated.doctorRequest = {
         ...updated.doctorRequest,
         triggered: true,
@@ -497,13 +806,15 @@ const submitMiniCheckin = async (req, res) => {
 
     const days = buildDaysPayload(updated);
 
+    const updatedWithMeta = withTrackerZoneMeta(updated);
     res.status(200).json({
       message: "Mini check-in saved!",
       stabilityScore,
       actionPlan,
-      tracker: updated,
+      tracker: updatedWithMeta,
       ...days,
       highRiskLoopCount: countHighRiskEvents(updated),
+      showDoctorPart: shouldShowDoctorPart(updated?.current?.zone),
     });
 
   } catch (err) {
@@ -519,7 +830,12 @@ const getActionPlan = async (req, res) => {
   try {
     const tracker = await ZonesTracker.findOne({ userId: req.user.id });
     if (!tracker?.actionPlan) return res.status(404).json({ hasActionPlan: false });
-    res.status(200).json({ hasActionPlan: true, actionPlan: tracker.actionPlan });
+    res.status(200).json({
+      hasActionPlan: true,
+      actionPlan: tracker.actionPlan,
+      showDoctorPart: shouldShowDoctorPart(tracker?.current?.zone),
+      zoneDisplayName: getZoneDisplayName(tracker?.current?.zone),
+    });
   } catch (err) {
     console.error("GetActionPlan error:", err.message);
     res.status(500).json({ message: "Server error." });
@@ -546,13 +862,29 @@ const getZonesHistory = async (req, res) => {
 
     const realHistory = allAssessments.map(rf => ({
       zone:             rf.zone,
+      zoneDisplayName:  getZoneDisplayName(rf.zone),
+      showDoctorPart:   shouldShowDoctorPart(rf.zone),
       finalScore:       rf.finalScore,
       confidencePct:    rf.confidencePct,
       detectedSymptoms: rf.detectedSymptoms,
       savedAt:          rf.createdAt,
     }));
 
-    res.status(200).json({ hasHistory: true, tracker, realHistory });
+    const latestRapidFire = await RapidFire
+      .findOne({ userId: req.user.id })
+      .sort({ createdAt: -1 })
+      .select("zone finalScore confidencePct detectedSymptoms lifestyleAnswers createdAt");
+
+    const pattern = buildZonePattern(allAssessments);
+    pattern.patterns = buildRapidFirePatterns(latestRapidFire);
+
+    res.status(200).json({
+      hasHistory: true,
+      tracker: withTrackerZoneMeta(tracker),
+      realHistory,
+      showDoctorPart: shouldShowDoctorPart(tracker?.current?.zone),
+      pattern,
+    });
 
   } catch (err) {
     console.error("GetHistory error:", err.message);
@@ -578,7 +910,11 @@ const getAIInsights = async (req, res) => {
       latest?.lifestyleAnswers || []
     );
 
-    res.status(200).json({ insights });
+    res.status(200).json({
+      insights,
+      showDoctorPart: shouldShowDoctorPart(tracker?.current?.zone),
+      zoneDisplayName: getZoneDisplayName(tracker?.current?.zone),
+    });
   } catch (err) {
     console.error("GetAIInsights error:", err.message);
     res.status(500).json({ message: "Server error." });
@@ -619,7 +955,7 @@ const fixHistory = async (req, res) => {
     const updated = await ZonesTracker.findOneAndUpdate(
       { userId },
       { $set: { current: currentSnap, history: historySnaps } },
-      { new: true }
+      { returnDocument: "after" }
     );
 
     res.status(200).json({
@@ -640,4 +976,5 @@ module.exports = {
   getZonesHistory,
   getAIInsights,
   fixHistory,
+  enableDoctorCtaTest,
 };

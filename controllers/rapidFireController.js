@@ -11,12 +11,27 @@ const WEIGHTS = {
   ovulationIssues:  4,
 };
 
-const MAX_SEVERITY = 4; // ✅ FIXED: matches frontend 4-level severity (was 3)
+const MAX_SEVERITY = 4;
 
 const MAX_BASE_SCORE =
   Object.values(WEIGHTS).reduce((sum, w) => sum + w, 0) * MAX_SEVERITY;
 
 const MAX_FINAL_SCORE = 120;
+
+const ZONE_DISPLAY_NAMES = {
+  healthy:  "stabilize and recover",
+  mild:     "support sensitivity",
+  moderate: "build consistency",
+  high:     "maintain and optimize",
+};
+
+function getZoneDisplayName(zone) {
+  return ZONE_DISPLAY_NAMES[zone] || zone;
+}
+
+function shouldShowDoctorPart(zone) {
+  return zone === "moderate" || zone === "high";
+}
 
 function getLifestyleScore(lifestyleAnswers) {
   const map = { never: 0, sometimes: 1, often: 2, always: 3 };
@@ -43,9 +58,9 @@ function getAgeMultiplier(ageGroup) {
 }
 
 function getZone(score) {
-  if (score <= 20) return "healthy";
-  if (score <= 35) return "mild";
-  if (score <= 55) return "moderate";
+  if (score <= 30) return "healthy";
+  if (score <= 55) return "mild";
+  if (score <= 85) return "moderate";
   return "high";
 }
 
@@ -55,13 +70,11 @@ function getRecommendations(zone, detectedSymptoms, lifestyleAnswers) {
       "Maintain your current healthy lifestyle 🌿",
       "Track your menstrual cycle regularly 📅",
       "Stay consistent with sleep and exercise",
-      "Annual gynecologist checkup recommended",
     ],
     mild: [
       "Reduce refined sugar and processed foods 🥗",
       "Exercise at least 30 minutes daily 🏃‍♀️",
       "Track your cycle and symptoms monthly",
-      "Consult a gynecologist if symptoms persist",
     ],
     moderate: [
       "Consult a gynecologist for hormonal evaluation 🩺",
@@ -110,13 +123,11 @@ const saveRapidFire = async (req, res) => {
       return res.status(400).json({ message: "Incomplete data submitted." });
     }
 
-    // Build severity map
     const severityMap = {};
     symptomAnswers.forEach(({ symptom, present, severity }) => {
       severityMap[symptom] = present ? (severity || 0) : 0;
     });
 
-    // Base weighted score
     let baseScore = 0;
     const detectedSymptoms = [];
     for (const [symptom, weight] of Object.entries(WEIGHTS)) {
@@ -161,9 +172,11 @@ const saveRapidFire = async (req, res) => {
     res.status(200).json({
       message: "Assessment saved!",
       score: finalScore,
-      maxScore: MAX_FINAL_SCORE,   // ✅ included so frontend meter works
+      maxScore: MAX_FINAL_SCORE,
       confidencePct,
       zone,
+      zoneDisplayName: getZoneDisplayName(zone),
+      showDoctorPart: shouldShowDoctorPart(zone),
       detectedSymptoms,
       recommendations,
       persistentRisk,
@@ -194,7 +207,11 @@ const getRapidFire = async (req, res) => {
     const persistentRisk =
       last3.length === 3 && last3.every(r => r.zone === latest.zone);
 
-    res.status(200).json({ hasResult: true, result: latest, persistentRisk });
+    const resultWithZoneMeta = latest.toObject();
+    resultWithZoneMeta.zoneDisplayName = getZoneDisplayName(resultWithZoneMeta.zone);
+    resultWithZoneMeta.showDoctorPart = shouldShowDoctorPart(resultWithZoneMeta.zone);
+
+    res.status(200).json({ hasResult: true, result: resultWithZoneMeta, persistentRisk });
 
   } catch (error) {
     console.error("GetRapidFire error:", error.message);
@@ -210,7 +227,13 @@ const getRapidFireHistory = async (req, res) => {
       .sort({ createdAt: -1 })
       .select("zone finalScore confidencePct detectedSymptoms createdAt");
 
-    res.status(200).json({ history });
+    const historyWithZoneMeta = history.map((entry) => ({
+      ...entry.toObject(),
+      zoneDisplayName: getZoneDisplayName(entry.zone),
+      showDoctorPart: shouldShowDoctorPart(entry.zone),
+    }));
+
+    res.status(200).json({ history: historyWithZoneMeta });
 
   } catch (error) {
     console.error("GetHistory error:", error.message);

@@ -258,7 +258,7 @@ async function calculateAndSaveWellnessScore(userId) {
   const saved = await WellnessScore.findOneAndUpdate(
     { userId },
     { $set: newEntry },
-    { upsert: true, new: true }
+    { upsert: true, returnDocument: "after" }
   );
 
   return {

@@ -4,7 +4,29 @@ const SkinEntry   = require("../models/SkinEntry");
 const PeriodTracker = require("../models/PeriodTracker");
 
 const OPENROUTER_KEY = process.env.OPENROUTER_API_KEY;
-const VISION_MODEL   = "openrouter/auto";
+const VISION_MODEL   = process.env.OPENROUTER_VISION_MODEL || "openrouter/auto";
+
+function extractFirstJsonObject(text) {
+  if (!text) throw new Error("Empty model response");
+  const cleaned = String(text).replace(/```json|```/gi, "").trim();
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+    throw new Error("No JSON object found in model response");
+  }
+  const candidate = cleaned.slice(firstBrace, lastBrace + 1);
+  return JSON.parse(candidate);
+}
+
+function getMissingSkinEnv() {
+  const required = [
+    "OPENROUTER_API_KEY",
+    "CLOUDINARY_CLOUD_NAME",
+    "CLOUDINARY_API_KEY",
+    "CLOUDINARY_API_SECRET",
+  ];
+  return required.filter((key) => !process.env[key]);
+}
 
 // ── Helper: compute cycle day + phase from lastPeriod ────────────────────────
 function getCycleContext(lastPeriod, cycleLengthDays = 28) {
@@ -44,32 +66,82 @@ function uploadToCloudinary(buffer, mimeType) {
 }
 
 // ── Helper: call OpenRouter vision model ──────────────────────────────────────
-async function callVisionAI(base64Image, mimeType, promptText) {
-  const { data } = await axios.post(
-    "https://openrouter.ai/api/v1/chat/completions",
-    {
-      model: VISION_MODEL,
+async function callVisionAI({ imageUrl, mimeType, base64Image, promptText }) {
+  const url = "https://openrouter.ai/api/v1/chat/completions";
+  const headers = {
+    "Content-Type": "application/json",
+    "Accept": "application/json",
+    "Authorization": `Bearer ${OPENROUTER_KEY}`,
+    "HTTP-Referer": "https://herspace.app",
+    "X-Title": "HerSpace Skin Analysis",
+  };
+
+  const imagePayloadUrl = imageUrl
+    ? imageUrl
+    : `data:${mimeType};base64,${base64Image}`;
+
+  const models = [
+    VISION_MODEL,
+    "openrouter/auto",
+    "google/gemini-2.0-flash", // common vision-capable fallback on OpenRouter
+  ].filter((v, i, a) => Boolean(v) && a.indexOf(v) === i);
+
+  let lastErr;
+  for (const model of models) {
+    const baseBody = {
+      model,
       messages: [{
         role: "user",
         content: [
-          { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64Image}` } },
+          { type: "image_url", image_url: { url: imagePayloadUrl } },
           { type: "text", text: promptText },
         ],
       }],
       max_tokens: 900,
       temperature: 0.4,
-    },
-    {
-      headers: {
-        "Content-Type":  "application/json",
-        "Authorization": `Bearer ${OPENROUTER_KEY}`,
-        "HTTP-Referer":  "https://herspace.app",
-        "X-Title":       "HerSpace Skin Analysis",
-      },
+    };
+
+    const attempts = [
+      { ...baseBody, response_format: { type: "json_object" } },
+      { ...baseBody },
+    ];
+
+    for (const body of attempts) {
+      try {
+        const resp = await axios.post(url, body, {
+          headers,
+          timeout: 30000,
+          validateStatus: () => true,
+          maxBodyLength: Infinity,
+        });
+
+        const { data, status } = resp;
+        if (!data) throw new Error("Empty OpenRouter response");
+
+        if (status < 200 || status >= 300) {
+          const msg = data?.error?.message || `OpenRouter HTTP ${status}`;
+          const err = new Error(`${msg} (model=${model}, status=${status})`);
+          err._openrouter = { status, model, data };
+          throw err;
+        }
+
+        if (data.error) {
+          const err = new Error(`${data.error.message || "Vision model error"} (model=${model})`);
+          err._openrouter = { status, model, data };
+          throw err;
+        }
+
+        const content = data?.choices?.[0]?.message?.content;
+        if (content) return content;
+
+        throw new Error(`OpenRouter response missing message content (model=${model})`);
+      } catch (err) {
+        lastErr = err;
+      }
     }
-  );
-  if (data.error) throw new Error(data.error.message || "Vision model error");
-  return data?.choices?.[0]?.message?.content || "";
+  }
+
+  throw lastErr || new Error("Vision model error");
 }
 
 // ── MODERATION PROMPT ─────────────────────────────────────────────────────────
@@ -142,6 +214,14 @@ Be empathetic, clear, and medically cautious. Always remind users this is not a 
 // ════════════════════════════════════════════════════════════════════════════
 const analyzeSkin = async (req, res) => {
   try {
+    const missingEnv = getMissingSkinEnv();
+    if (missingEnv.length) {
+      console.error("Skin analyzer misconfigured. Missing env:", missingEnv.join(", "));
+      return res.status(500).json({
+        message: "Skin analyzer is not configured correctly on server.",
+      });
+    }
+
     if (!req.file) {
       return res.status(400).json({ message: "No image uploaded." });
     }
@@ -150,43 +230,7 @@ const analyzeSkin = async (req, res) => {
     const mimeType    = req.file.mimetype;
     const userId      = req.user.id;
 
-    // ── Step 1: Content Moderation ────────────────────────────────────────
-    console.log("🔍 Running content moderation...");
-    let moderationResult;
-    try {
-      const modText = await callVisionAI(base64Image, mimeType, MODERATION_PROMPT);
-      const cleaned = modText.replace(/```json|```/g, "").trim();
-      moderationResult = JSON.parse(cleaned);
-    } catch (modErr) {
-      console.error("Moderation check failed:", modErr.message);
-      return res.status(400).json({
-        message: "Unable to verify image safety. Please try again with a clearer real photo of your skin.",
-      });
-    }
-
-    // ✅ Block AI-generated images first — separate clear error message
-    if (moderationResult.aiGenerated) {
-      console.warn("🚫 AI-generated image blocked:", moderationResult.reason);
-      return res.status(400).json({
-        message: "AI-generated or digitally created images are not allowed. Please upload a real photo of your skin taken with your camera or phone. 📸",
-        blocked: true,
-        reason:  "ai_generated",
-      });
-    }
-
-    // ✅ Block unsafe content
-    if (!moderationResult.safe) {
-      console.warn("🚫 Image blocked by moderation:", moderationResult.reason);
-      return res.status(400).json({
-        message: `This image cannot be processed. ${moderationResult.reason || "Please upload a clear real photo of your face, arms, hands, or neck (clothed)."}`,
-        blocked: true,
-        reason:  "unsafe_content",
-      });
-    }
-
-    console.log("✅ Moderation passed — body part:", moderationResult.bodyPart);
-
-    // ── Step 2: Upload to Cloudinary ──────────────────────────────────────
+    // ── Step 1: Upload to Cloudinary ──────────────────────────────────────
     console.log("☁️ Uploading to Cloudinary...");
     let cloudinaryResult;
     try {
@@ -200,15 +244,77 @@ const analyzeSkin = async (req, res) => {
     const publicId = cloudinaryResult.public_id;
     console.log("✅ Uploaded to Cloudinary:", imageUrl);
 
+    // ── Step 2: Content Moderation (via Cloudinary URL to avoid base64 limits) ──
+    console.log("🔍 Running content moderation...");
+    let moderationResult;
+    try {
+      const modText = await callVisionAI({ imageUrl, mimeType, base64Image, promptText: MODERATION_PROMPT });
+      moderationResult = extractFirstJsonObject(modText);
+    } catch (modErr) {
+      const details =
+        modErr?._openrouter?.data?.error?.message ||
+        modErr?.response?.data?.error?.message ||
+        modErr?.message ||
+        "Unknown error";
+      console.error("Moderation check failed:", details);
+      await cloudinary.uploader.destroy(publicId).catch(() => {});
+      const detailText = String(details || "");
+      const isAuthIssue =
+        /user not found/i.test(detailText) ||
+        /invalid api key/i.test(detailText) ||
+        /unauthorized/i.test(detailText) ||
+        /forbidden/i.test(detailText) ||
+        modErr?._openrouter?.status === 401 ||
+        modErr?._openrouter?.status === 403;
+
+      if (isAuthIssue) {
+        return res.status(500).json({
+          message: "Skin analyzer AI service is not configured correctly on server.",
+          code: process.env.NODE_ENV === "production" ? undefined : "OPENROUTER_AUTH_FAILED",
+          debug: process.env.NODE_ENV === "production" ? undefined : detailText.slice(0, 300),
+        });
+      }
+
+      return res.status(502).json({
+        message: "Skin safety check service is temporarily unavailable. Please try again in a moment.",
+        code: process.env.NODE_ENV === "production" ? undefined : "OPENROUTER_MODERATION_FAILED",
+        debug: process.env.NODE_ENV === "production" ? undefined : detailText.slice(0, 300),
+      });
+    }
+
+    // ✅ Block AI-generated images first — separate clear error message
+    if (moderationResult.aiGenerated) {
+      console.warn("🚫 AI-generated image blocked:", moderationResult.reason);
+      await cloudinary.uploader.destroy(publicId).catch(() => {});
+      return res.status(400).json({
+        message: "AI-generated or digitally created images are not allowed. Please upload a real photo of your skin taken with your camera or phone.",
+        blocked: true,
+        reason:  "ai_generated",
+      });
+    }
+
+    // ✅ Block unsafe content
+    if (!moderationResult.safe) {
+      console.warn("🚫 Image blocked by moderation:", moderationResult.reason);
+      await cloudinary.uploader.destroy(publicId).catch(() => {});
+      return res.status(400).json({
+        message: `This image cannot be processed. ${moderationResult.reason || "Please upload a clear real photo of your face, arms, hands, or neck (clothed)."}`,
+        blocked: true,
+        reason:  "unsafe_content",
+      });
+    }
+
+    console.log("✅ Moderation passed — body part:", moderationResult.bodyPart);
+
     // ── Step 3: AI Skin Analysis ──────────────────────────────────────────
     console.log("🤖 Running skin analysis...");
     let analysisResult;
     try {
-      const rawText = await callVisionAI(base64Image, mimeType, ANALYSIS_PROMPT);
-      const cleaned = rawText.replace(/```json|```/g, "").trim();
-      analysisResult = JSON.parse(cleaned);
+      const rawText = await callVisionAI({ imageUrl, mimeType, base64Image, promptText: ANALYSIS_PROMPT });
+      analysisResult = extractFirstJsonObject(rawText);
     } catch (analysisErr) {
-      console.error("Skin analysis failed:", analysisErr.message);
+      const details = analysisErr?.response?.data?.error?.message || analysisErr.message;
+      console.error("Skin analysis failed:", details);
       // Image already uploaded — delete from Cloudinary to avoid orphan
       await cloudinary.uploader.destroy(publicId).catch(() => {});
       return res.status(500).json({ message: "Skin analysis failed. Please try again." });
